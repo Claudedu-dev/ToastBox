@@ -58,6 +58,11 @@ singbox_install() {
   echo "install sing-box ${1:-latest}" >>"$MOCK_LOG"
   cp "$MOCK_FIXTURES/fake-sing-box" "$TB_SINGBOX_BIN"
 }
+singbox_restore_version() {
+  echo "restore sing-box $1" >>"$MOCK_LOG"
+  [[ -z "${MOCK_SINGBOX_RESTORE_FAILS:-}" ]] || return 1
+  cp "$MOCK_FIXTURES/fake-sing-box" "$TB_SINGBOX_BIN"
+}
 singbox_remove() {
   echo "remove sing-box purge=$1" >>"$MOCK_LOG"
   [[ -z "${MOCK_REMOVE_FAILS:-}" ]] || return 1

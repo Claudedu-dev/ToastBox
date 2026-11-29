@@ -1356,6 +1356,7 @@ preflight_ports() {
 }
 
 TB_PREV_CORE_BIN=""
+TB_PREV_SINGBOX_VER=""
 TB_PREV_CORE_ACTIVE=0
 
 check_requested_core_version() {
@@ -1368,25 +1369,46 @@ check_requested_core_version() {
 }
 
 restore_core_bin() {
-  local prev_bin="$1" was_active="$2" svc="$3" tmp
-  [[ -n "$prev_bin" && -f "$prev_bin" && "$CFG_CORE" == "xray" ]] || return 0
-  tmp="$TB_XRAY_BIN.toastbox-restore"
-  if cp -p "$prev_bin" "$tmp" && mv -f "$tmp" "$TB_XRAY_BIN"; then
-    log_warn warn_core_rolled_back "$CFG_CORE"
-    if [[ "$was_active" == "1" ]]; then
+  local prev_bin="$1" was_active="$2" svc="$3" prev_pkg="${4:-$TB_PREV_SINGBOX_VER}" tmp cur_pkg=""
+  if [[ "$CFG_CORE" == "xray" ]]; then
+    [[ -n "$prev_bin" && -f "$prev_bin" ]] || return 0
+    tmp="$TB_XRAY_BIN.toastbox-restore"
+    if cp -p "$prev_bin" "$tmp" && mv -f "$tmp" "$TB_XRAY_BIN"; then
+      log_warn warn_core_rolled_back "$CFG_CORE"
+      if [[ "$was_active" == "1" ]]; then
+        service_restart_checked "$svc" || true
+      fi
+    else
+      rm -f "$tmp"
+    fi
+    return 0
+  fi
+
+  if [[ "$CFG_CORE" == "sing-box" && -n "$prev_pkg" ]]; then
+    cur_pkg="$(singbox_installed_version || true)"
+    if ! singbox_is_installed || [[ "$cur_pkg" != "$prev_pkg" ]]; then
+      if singbox_restore_version "$prev_pkg"; then
+        log_warn warn_singbox_rolled_back "$prev_pkg"
+        if [[ "$was_active" == "1" ]]; then
+          service_restart_checked "$svc" || true
+        fi
+      else
+        log_warn warn_singbox_not_rolled_back "${cur_pkg:-?}" "$prev_pkg"
+      fi
+    elif [[ "$was_active" == "1" ]] && ! service_is_active "$svc"; then
       service_restart_checked "$svc" || true
     fi
-  else
-    rm -f "$tmp"
   fi
+  return 0
 }
 
 # ensure_core [force]: installs the core when it is missing, when a specific
 # version was requested or when forced (update), then checks that it is
 # recent enough for the configuration we write.
 ensure_core() {
-  local force="${1:-0}" version min prev_bin="" was_active=0 svc=""
+  local force="${1:-0}" version min prev_bin="" prev_pkg="" was_active=0 svc=""
   TB_PREV_CORE_BIN=""
+  TB_PREV_SINGBOX_VER=""
   TB_PREV_CORE_ACTIVE=0
   check_sockopt_support "$CFG_CORE"
   check_xhttp_core_support "$CFG_CORE"
@@ -1398,23 +1420,26 @@ ensure_core() {
     if [[ "$CFG_CORE" == "xray" && -f "$TB_XRAY_BIN" ]]; then
       prev_bin="$TB_TMP/prev-xray"
       cp -p "$TB_XRAY_BIN" "$prev_bin" || prev_bin=""
+    elif [[ "$CFG_CORE" == "sing-box" ]] && singbox_is_installed; then
+      prev_pkg="$(singbox_installed_version || true)"
     fi
     log_info info_installing_core "$CFG_CORE"
     if ! core_call install "$OPT_CORE_VERSION"; then
-      restore_core_bin "$prev_bin" "$was_active" "$svc"
+      restore_core_bin "$prev_bin" "$was_active" "$svc" "$prev_pkg"
       die err_core_install "$CFG_CORE"
     fi
   fi
   if ! core_call is_installed; then
-    restore_core_bin "$prev_bin" "$was_active" "$svc"
+    restore_core_bin "$prev_bin" "$was_active" "$svc" "$prev_pkg"
     die err_core_install "$CFG_CORE"
   fi
   version="$(core_call version || true)"
   if [[ -z "$version" ]] || ! ver_ge "$version" "$min"; then
-    restore_core_bin "$prev_bin" "$was_active" "$svc"
+    restore_core_bin "$prev_bin" "$was_active" "$svc" "$prev_pkg"
     die err_core_too_old "$CFG_CORE" "${version:-?}" "$min"
   fi
   TB_PREV_CORE_BIN="$prev_bin"
+  TB_PREV_SINGBOX_VER="$prev_pkg"
   TB_PREV_CORE_ACTIVE="$was_active"
   log_ok ok_core_ready "$CFG_CORE" "$version"
 }
@@ -1695,11 +1720,21 @@ cmd_install() {
   fi
 
   local -a old_fw_rules=("${CFG_FW_RULES[@]}")
-  sync_firewall
+  if ! sync_firewall; then
+    if [[ "$OPT_NO_FIREWALL" != "1" ]]; then
+      fw_sync "${old_fw_rules[@]}" || true
+    fi
+    acme_timer_restore "$acme_backup"
+    certbot_hook_restore "$hook_backup"
+    hy2_hop_restore "$hop_backup"
+    rollback_applied_config "$old_svc"
+    restore_core_bin "$TB_PREV_CORE_BIN" "$TB_PREV_CORE_ACTIVE" "$(core_call service)"
+    die err_fw_sync
+  fi
 
   if ! state_save; then
     if [[ "$OPT_NO_FIREWALL" != "1" ]]; then
-      fw_sync "${old_fw_rules[@]}"
+      fw_sync "${old_fw_rules[@]}" || true
     fi
     acme_timer_restore "$acme_backup"
     certbot_hook_restore "$hook_backup"
@@ -1739,7 +1774,11 @@ cmd_update() {
     restore_core_bin "$TB_PREV_CORE_BIN" "$TB_PREV_CORE_ACTIVE" "$(core_call service)"
     die err_apply
   fi
-  state_save || die err_state_save "$TB_STATE_FILE"
+  if ! state_save; then
+    rollback_applied_config
+    restore_core_bin "$TB_PREV_CORE_BIN" "$TB_PREV_CORE_ACTIVE" "$(core_call service)"
+    die err_state_save "$TB_STATE_FILE"
+  fi
   log_ok ok_updated "$CFG_CORE" "$(core_call version || true)"
 }
 
@@ -1906,7 +1945,7 @@ cmd_uninstall() {
   hy2_hop_disable
   certbot_hook_remove
   acme_timer_remove
-  fw_close_all
+  fw_close_all || true
   if [[ "$OPT_PURGE" == "1" ]]; then
     rm -rf "$TB_STATE_DIR"
   else

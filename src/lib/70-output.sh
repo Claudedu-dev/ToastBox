@@ -766,17 +766,97 @@ EOF
 # are left out: no client needs them, and this output tends to get pasted into
 # issues and chats.
 show_json() {
-  local vless_uri="" ss_uri="" hy2_uri="" xhttp_uri="" xhttp_ws_uri=""
-  [[ "$OUT_VLESS" == "1" ]] && vless_uri="$(vless_link)"
-  [[ "$OUT_SS" == "1" ]] && ss_uri="$(ss_link)"
-  [[ "$OUT_HY2" == "1" ]] && hy2_uri="$(hy2_link)"
-  [[ "$OUT_XHTTP" == "1" ]] && xhttp_uri="$(xhttp_link)"
-  [[ "$OUT_XHTTP" == "1" && "$CFG_XHTTP_WS" == "1" ]] && xhttp_ws_uri="$(xhttp_ws_link)"
+  local vless_uri="" ss_uri="" hy2_uri="" xhttp_uri="" xhttp_ws_uri="" filtered=0
+  [[ -n "${OPT_PROTOCOLS:-}" ]] && filtered=1
+  [[ "${OUT_VLESS:-0}" == "1" ]] && vless_uri="$(vless_link)"
+  [[ "${OUT_SS:-0}" == "1" ]] && ss_uri="$(ss_link)"
+  [[ "${OUT_HY2:-0}" == "1" ]] && hy2_uri="$(hy2_link)"
+  [[ "${OUT_XHTTP:-0}" == "1" ]] && xhttp_uri="$(xhttp_link)"
+  [[ "${OUT_XHTTP:-0}" == "1" && "$CFG_XHTTP_WS" == "1" ]] && xhttp_ws_uri="$(xhttp_ws_link)"
+  # shellcheck disable=SC2016  # jq variables, not shell ones
   state_json | jq \
+    --arg out_vless "${OUT_VLESS:-0}" \
+    --arg out_ss "${OUT_SS:-0}" \
+    --arg out_hy2 "${OUT_HY2:-0}" \
+    --arg out_xhttp "${OUT_XHTTP:-0}" \
+    --arg filtered "$filtered" \
     --arg vless "$vless_uri" --arg ss "$ss_uri" --arg hy2 "$hy2_uri" \
     --arg xhttp "$xhttp_uri" --arg xhttp_ws "$xhttp_ws_uri" \
     --arg version "$TB_VERSION" '
-    del(.firewall, .schema, .vless.private_key, .hy2.key, .xhttp.key)
+    {
+      core: .core,
+      server_addr: .server_addr,
+      node_name: .node_name,
+      listen: .listen,
+      block_bt: .block_bt,
+      allow_private: .allow_private,
+      sockopt: .sockopt
+    }
+    + (if $out_vless == "1" then {
+      vless: {
+        enabled: true,
+        port: .vless.port,
+        uuid: .vless.uuid,
+        sni: .vless.sni,
+        target: .vless.target,
+        public_key: .vless.public_key,
+        short_id: .vless.short_id
+      }
+    } elif $filtered == "1" then {} else {vless: {enabled: false}} end)
+    + (if $out_ss == "1" then {
+      ss: {
+        enabled: true,
+        port: .ss.port,
+        method: .ss.method,
+        password: .ss.password,
+        network: .ss.network
+      }
+    } elif $filtered == "1" then {} else {ss: {enabled: false}} end)
+    + (if $out_hy2 == "1" then {
+      hy2: {
+        enabled: true,
+        port: .hy2.port,
+        password: .hy2.password,
+        tls: .hy2.tls,
+        sni: .hy2.sni,
+        cert: .hy2.cert,
+        cert_sha256: .hy2.cert_sha256,
+        obfs: .hy2.obfs,
+        obfs_password: (if .hy2.obfs == "salamander" then .hy2.obfs_password else "" end),
+        masquerade: .hy2.masquerade,
+        cert_file: .hy2.cert_file,
+        certbot_hook: .hy2.certbot_hook,
+        acme: .hy2.acme,
+        hop: .hy2.hop
+      }
+    } elif $filtered == "1" then {} else {hy2: {enabled: false}} end)
+    + (if $out_xhttp == "1" then {
+      xhttp: {
+        enabled: true,
+        tls: .xhttp.tls,
+        listen: .xhttp.listen,
+        port: .xhttp.port,
+        public_port: .xhttp.public_port,
+        connect_addr: .xhttp.connect_addr,
+        uuid: .xhttp.uuid,
+        host: .xhttp.host,
+        path: .xhttp.path,
+        mode: .xhttp.mode,
+        client_mode: .xhttp.client_mode,
+        alpn: .xhttp.alpn,
+        cert: .xhttp.cert,
+        cert_sha256: .xhttp.cert_sha256,
+        cert_file: .xhttp.cert_file,
+        certbot_hook: .xhttp.certbot_hook,
+        ws: (if .xhttp.ws.enabled then {
+          enabled: true,
+          port: .xhttp.ws.port,
+          public_port: .xhttp.ws.public_port,
+          path: .xhttp.ws.path,
+          heartbeat: .xhttp.ws.heartbeat
+        } else {enabled: false} end)
+      }
+    } elif $filtered == "1" then {} else {xhttp: {enabled: false}} end)
     + {toastbox_version: $version}
     + {links: ({} + (if $vless != "" then {vless: $vless} else {} end)
                   + (if $ss != "" then {ss: $ss} else {} end)

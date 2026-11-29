@@ -19,9 +19,33 @@ singbox_version() {
   "$TB_SINGBOX_BIN" version 2>/dev/null | awk 'NR == 1 {print $3}'
 }
 
+# Exact Debian package version when managed by dpkg, falling back to the
+# binary version string when TOASTBOX_SINGBOX_BIN overrides the binary path.
+singbox_installed_version() {
+  local pkg_ver=""
+  if [[ -z "${TOASTBOX_SINGBOX_BIN:-}" ]] && has_cmd dpkg-query; then
+    pkg_ver="$(dpkg-query -W -f='${Status}\t${Version}\n' sing-box 2>/dev/null |
+      awk -F'\t' '$1 == "install ok installed" {print $2; exit}')"
+  fi
+  if [[ -n "$pkg_ver" ]]; then
+    printf '%s' "$pkg_ver"
+    return 0
+  fi
+  singbox_is_installed && singbox_version
+}
+
+singbox_restore_version() {
+  local ver="$1"
+  [[ -n "$ver" ]] || return 1
+  apt_install --allow-downgrades "sing-box=$ver"
+}
+
 singbox_setup_repo() {
   install -d -m 755 /etc/apt/keyrings || return 1
-  tb_download "$TB_SINGBOX_KEY_URL" "$TB_SINGBOX_KEYRING" || die err_download "$TB_SINGBOX_KEY_URL"
+  if ! tb_download "$TB_SINGBOX_KEY_URL" "$TB_SINGBOX_KEYRING"; then
+    log_err err_download "$TB_SINGBOX_KEY_URL"
+    return 1
+  fi
   chmod a+r "$TB_SINGBOX_KEYRING" || return 1
   cat >"$TB_SINGBOX_APT_SOURCE" <<EOF || return 1
 Types: deb
@@ -41,13 +65,19 @@ EOF
 singbox_install() {
   local version="${1:-}" package="sing-box"
   singbox_setup_repo || return 1
-  apt-get update >&2 || die err_apt_update
+  if ! apt-get update >&2; then
+    log_err err_apt_update
+    return 1
+  fi
   if [[ -n "$version" ]]; then
     # Debian versions use "~" where the release tag has "-".
     version="${version#v}"
     package="sing-box=${version//-/\~}"
   fi
-  apt_install --allow-downgrades "$package" || die err_apt_install "$package"
+  if ! apt_install --allow-downgrades "$package"; then
+    log_err err_apt_install "$package"
+    return 1
+  fi
 }
 
 singbox_remove() {

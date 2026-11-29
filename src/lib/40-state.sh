@@ -436,19 +436,26 @@ state_remove() {
 # backup_file PATH PREFIX: copies PATH into the backup directory and keeps
 # the five most recent copies for that prefix. Prints the backup path.
 backup_file() {
-  local src="$1" prefix="$2" dest old
+  local src="$1" prefix="$2" base dest keep_name n=0 old
   [[ -f "$src" ]] || return 0
   install -d -m 700 "$TB_STATE_DIR" "$TB_BACKUP_DIR" || return 1
-  dest="$TB_BACKUP_DIR/$prefix-$(date +%Y%m%d-%H%M%S)-$$.json"
-  if ! cp -p "$src" "$dest" || ! chmod 600 "$dest"; then
+  base="$prefix-$(date +%Y%m%d-%H%M%S)"
+  dest="$TB_BACKUP_DIR/$base-$$.json"
+  while [[ -e "$dest" ]]; do
+    n=$((n + 1))
+    dest="$TB_BACKUP_DIR/$base-$n-$$.json"
+  done
+  if ! cp "$src" "$dest" || ! chmod 600 "$dest"; then
     rm -f "$dest"
     return 1
   fi
-  # Newest first; drop everything after the fifth.
-  find "$TB_BACKUP_DIR" -maxdepth 1 -type f -name "$prefix-*.json" -printf '%T@ %p\n' |
-    sort -rn | awk 'NR > 5 {sub(/^[^ ]+ /, ""); print}' |
+  keep_name="${dest##*/}"
+  # Keep this backup plus at most the four newest earlier copies (five total).
+  find "$TB_BACKUP_DIR" -maxdepth 1 -type f -name "$prefix-*.json" ! -name "$keep_name" -printf '%T@ %p\n' |
+    sort -rn | awk 'NR > 4 {sub(/^[^ ]+ /, ""); print}' |
     while IFS= read -r old; do
       rm -f "$old"
     done || true
+  [[ -f "$dest" ]] || return 1
   printf '%s' "$dest"
 }

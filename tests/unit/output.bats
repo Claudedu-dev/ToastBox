@@ -206,6 +206,42 @@ q() { jq -r "$1" <<<"$output"; }
   [[ "$output" != *"$CFG_HY2_KEY"* ]]
 }
 
+@test "show_json honours --protocols and strips unselected and disabled credentials" {
+  sample_hy2
+  sample_xhttp
+  CFG_XHTTP_WS=1
+  CFG_HY2_KEY_FILE="/etc/letsencrypt/live/ex/privkey.pem"
+  CFG_XHTTP_KEY_FILE="/etc/letsencrypt/live/ex/privkey.pem"
+
+  OPT_PROTOCOLS="xhttp"
+  select_output_protocols
+  run show_json
+  [ "$status" -eq 0 ]
+  [ "$(q '.links | keys | join(",")')" = "xhttp,xhttp_ws" ]
+  [ "$(q '.xhttp.uuid')" = "$CFG_XHTTP_UUID" ]
+  [ "$(q 'has("vless")')" = "false" ]
+  [ "$(q 'has("ss")')" = "false" ]
+  [ "$(q 'has("hy2")')" = "false" ]
+  [[ "$output" != *"$CFG_SS_PASSWORD"* ]]
+  [[ "$output" != *"$CFG_VLESS_UUID"* ]]
+  [[ "$output" != *"$CFG_HY2_PASSWORD"* ]]
+  [[ "$output" != *"$CFG_HY2_OBFS_PASSWORD"* ]]
+  [[ "$output" != *"privkey.pem"* ]]
+
+  OPT_PROTOCOLS=""
+  CFG_VLESS=0
+  CFG_SS=0
+  select_output_protocols
+  run show_json
+  [ "$status" -eq 0 ]
+  [ "$(q '.vless.enabled')" = "false" ]
+  [ "$(q '.ss.enabled')" = "false" ]
+  [ "$(q '.vless | keys | join(",")')" = "enabled" ]
+  [ "$(q '.ss | keys | join(",")')" = "enabled" ]
+  [[ "$output" != *"$CFG_SS_PASSWORD"* ]]
+  [[ "$output" != *"$CFG_VLESS_UUID"* ]]
+}
+
 @test "port hopping renders across URI and Xray / sing-box / Hysteria 2 client JSON" {
   sample_hy2
   OUT_VLESS=0

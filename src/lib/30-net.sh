@@ -247,50 +247,96 @@ fw_backend() {
   fi
 }
 
-# fw_open RULE ("443/tcp"): succeeds only when a new rule was really added,
-# so that a rule the administrator created is never recorded as ours.
+# fw_open RULE ("443/tcp"):
+#   0  a new rule was added (record ownership in CFG_FW_RULES)
+#   1  the rule already existed (administrator-managed; do not claim ownership)
+#   2  ufw failed to apply the rule
 fw_open() {
-  local out
-  out="$(LC_ALL=C ufw allow "$1" comment 'ToastBox' 2>&1 || true)"
-  [[ "$out" == *"Rule added"* || "$out" == *"Rules updated"* ]]
+  local out rc=0
+  out="$(LC_ALL=C ufw allow "$1" comment 'ToastBox' 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    return 2
+  fi
+  if [[ "$out" == *"Rule added"* || "$out" == *"Rules updated"* ]]; then
+    return 0
+  fi
+  if [[ "$out" == *"Skipping"* || "$out" == *"existing"* ]]; then
+    return 1
+  fi
+  [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+  return 2
 }
 
+# fw_close RULE ("443/tcp"): succeeds when removed or already absent.
 fw_close() {
-  LC_ALL=C ufw delete allow "$1" >/dev/null 2>&1 || true
+  local out rc=0
+  out="$(LC_ALL=C ufw delete allow "$1" 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    if [[ "$out" == *"non-existent"* && "$out" != *"ERROR:"* ]]; then
+      return 0
+    fi
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    return 1
+  fi
+  if [[ "$out" == *"ERROR:"* ]]; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  return 0
 }
 
 # fw_sync RULE...: opens the wanted rules and closes rules that an earlier
 # run added but that are no longer needed. Tracks ownership in CFG_FW_RULES.
 fw_sync() {
   local -a wanted=("$@") kept=()
-  local rule backend
+  local rule backend rc=0 had_err=0
   backend="$(fw_backend)"
   if [[ -z "$backend" ]]; then
     return 0
   fi
   for rule in "${CFG_FW_RULES[@]}"; do
     if ! in_list "$rule" "${wanted[@]}"; then
-      fw_close "$rule"
-      log_info info_fw_closed "$rule"
+      if fw_close "$rule"; then
+        log_info info_fw_closed "$rule"
+      else
+        kept+=("$rule")
+        log_warn warn_fw_close_failed "$rule"
+        had_err=1
+      fi
     fi
   done
   for rule in "${wanted[@]}"; do
     if in_list "$rule" "${CFG_FW_RULES[@]}"; then
-      kept+=("$rule")
-    elif fw_open "$rule"; then
-      kept+=("$rule")
-      log_ok info_fw_opened "$rule"
+      in_list "$rule" "${kept[@]}" || kept+=("$rule")
+    else
+      rc=0
+      fw_open "$rule" || rc=$?
+      if ((rc == 0)); then
+        kept+=("$rule")
+        log_ok info_fw_opened "$rule"
+      elif ((rc != 1)); then
+        log_err err_fw_open_failed "$rule"
+        had_err=1
+      fi
     fi
   done
   CFG_FW_RULES=("${kept[@]}")
+  ((had_err == 0))
 }
 
 fw_close_all() {
   local rule
+  local -a remaining=()
   [[ -n "$(fw_backend)" ]] || return 0
   for rule in "${CFG_FW_RULES[@]}"; do
-    fw_close "$rule"
-    log_info info_fw_closed "$rule"
+    if fw_close "$rule"; then
+      log_info info_fw_closed "$rule"
+    else
+      remaining+=("$rule")
+      log_warn warn_fw_close_failed "$rule"
+    fi
   done
-  CFG_FW_RULES=()
+  CFG_FW_RULES=("${remaining[@]}")
+  ((${#remaining[@]} == 0))
 }

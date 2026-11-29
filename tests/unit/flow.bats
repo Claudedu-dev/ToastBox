@@ -12,7 +12,8 @@ setup() {
   : >"$MOCK_LOG"
   unset MOCK_RESTART_FAILS MOCK_BUSY_PORT MOCK_PROBE_RC MOCK_DETECTED_ADDR \
     MOCK_CLOCK_UNSYNCED MOCK_FW_BACKEND FAKE_CORE_REJECT FAKE_XRAY_VERSION FAKE_SINGBOX_VERSION \
-    MOCK_ANSWERS MOCK_PROBE_FAIL_SNI MOCK_SERVICE_INACTIVE MOCK_REMOVE_FAILS MOCK_NO_IPV6
+    MOCK_ANSWERS MOCK_PROBE_FAIL_SNI MOCK_SERVICE_INACTIVE MOCK_REMOVE_FAILS MOCK_NO_IPV6 \
+    MOCK_SINGBOX_RESTORE_FAILS
 }
 
 # answers LINE...: the replies a user would type, one per prompt.
@@ -334,6 +335,13 @@ install_with_failed_state_save() {
   run_toastbox show --format json
   [ "$(jq -r .vless.uuid <<<"$output")" = "$(state .vless.uuid)" ]
   [ "$(jq -r '.links | keys | join(",")' <<<"$output")" = "ss,vless" ]
+
+  run_toastbox show --format json --protocols ss
+  [ "$status" -eq 0 ]
+  [ "$(jq -r 'has("vless")' <<<"$output")" = "false" ]
+  [ "$(jq -r '.ss.password' <<<"$output")" = "$(state .ss.password)" ]
+  [ "$(jq -r '.links | keys | join(",")' <<<"$output")" = "ss" ]
+  [[ "$output" != *"$(state .vless.uuid)"* ]]
 
   run_toastbox show --format xray
   [ "$(jq -r '.outbounds[0].streamSettings.realitySettings.password' <<<"$output")" = "$(state .vless.public_key)" ]
@@ -941,4 +949,157 @@ XEOF
   [ "$status" -eq 0 ]
   [ "$(jq -r '.tls.pinSHA256' <<<"$output")" = "$sha2" ]
   [ "$(jq -r '.tls.insecure' <<<"$output")" = "true" ]
+}
+
+@test "update: an incompatible new sing-box package is rolled back or reported on failure" {
+  run_toastbox install -y --core sing-box --protocols ss --server-addr 203.0.113.10 --ss-port 28443
+  [ "$status" -eq 0 ]
+  : >"$MOCK_LOG"
+
+  run bash -c '
+    export TOASTBOX_SOURCE_ONLY=1
+    source "$1/src/main.sh"
+    source "$1/tests/unit/mocks.bash"
+    singbox_install() {
+      echo "install sing-box ${1:-latest}" >>"$MOCK_LOG"
+      cat >"$TB_SINGBOX_BIN" <<"SEOF"
+#!/usr/bin/env bash
+case "${1:-}" in
+  version) echo "sing-box version 1.99.0" ;;
+  check) echo "rejected" >&2; exit 1 ;;
+  *) exit 2 ;;
+esac
+SEOF
+      chmod +x "$TB_SINGBOX_BIN"
+    }
+    tb_main update
+  ' _ "$REPO_ROOT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Restored the previous sing-box package (1.14.4)"* ]]
+  [[ "$output" != *"Nothing was changed"* ]]
+  [[ "$("$TB_SINGBOX_BIN" version)" == *"1.14.4"* ]]
+  [[ "$(calls)" == *"restore sing-box 1.14.4"* ]]
+  [[ "$(calls)" == *"restart sing-box"* ]]
+
+  : >"$MOCK_LOG"
+  export MOCK_SINGBOX_RESTORE_FAILS=1
+  run bash -c '
+    export TOASTBOX_SOURCE_ONLY=1
+    source "$1/src/main.sh"
+    source "$1/tests/unit/mocks.bash"
+    singbox_install() {
+      echo "install sing-box ${1:-latest}" >>"$MOCK_LOG"
+      cat >"$TB_SINGBOX_BIN" <<"SEOF"
+#!/usr/bin/env bash
+case "${1:-}" in
+  version) echo "sing-box version 1.99.0" ;;
+  check) echo "rejected" >&2; exit 1 ;;
+  *) exit 2 ;;
+esac
+SEOF
+      chmod +x "$TB_SINGBOX_BIN"
+    }
+    tb_main update
+  ' _ "$REPO_ROOT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"remains at 1.99.0"* ]]
+  [[ "$output" == *"1.14.4"* ]]
+  [[ "$("$TB_SINGBOX_BIN" version)" == *"1.99.0"* ]]
+}
+
+@test "firewall: ufw existing rules are skipped and ufw errors roll back or preserve ownership" {
+  run_with_real_fw() {
+    local mode="$1"
+    shift
+    run bash -c '
+      export TOASTBOX_SOURCE_ONLY=1
+      source "$1/src/main.sh"
+      real_fw="$(declare -f fw_backend fw_open fw_close)"
+      source "$1/tests/unit/mocks.bash"
+      eval "$real_fw"
+      mode="$2"
+      shift 2
+      ufw() {
+        case "$1:$mode" in
+          status:*) echo "Status: active" ;;
+          allow:skip)
+            echo "allow $2" >>"$MOCK_LOG"
+            echo "Skipping adding existing rule"
+            ;;
+          allow:allow-fail)
+            echo "allow $2" >>"$MOCK_LOG"
+            echo "ERROR: Could not lock firewall" >&2
+            return 1
+            ;;
+          allow:*)
+            echo "allow $2" >>"$MOCK_LOG"
+            echo "Rule added"
+            ;;
+          delete:delete-fail-443)
+            echo "delete $3" >>"$MOCK_LOG"
+            if [[ "$3" == "443/tcp" ]]; then
+              echo "ERROR: Could not delete rule" >&2
+              return 1
+            fi
+            ;;
+          delete:*)
+            echo "delete $3" >>"$MOCK_LOG"
+            ;;
+          *) return 1 ;;
+        esac
+      }
+      tb_main install -y "$@"
+    ' _ "$REPO_ROOT" "$mode" "$@"
+  }
+
+  # 1. Existing administrator rule is kept without claiming ownership.
+  : >"$MOCK_LOG"
+  run_with_real_fw skip --core xray --protocols vless --server-addr 203.0.113.10 --reality-sni www.example.com
+  [ "$status" -eq 0 ]
+  [ "$(state '.firewall.rules | length')" -eq 0 ]
+
+  # 2. Failed ufw allow during reconfigure rolls back config and keeps prior state.
+  local before_state before_config
+  before_state="$(<"$TB_STATE_FILE")"
+  before_config="$(<"$TB_XRAY_CONFIG")"
+  : >"$MOCK_LOG"
+  run_with_real_fw allow-fail --vless-port 8443
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"failed to allow 8443/tcp"* ]]
+  [ "$(<"$TB_STATE_FILE")" = "$before_state" ]
+  [ "$(<"$TB_XRAY_CONFIG")" = "$before_config" ]
+
+  # 3. Normal install records 443/tcp ownership; subsequent delete failure preserves ownership and rolls back.
+  run_with_real_fw ok --vless-port 443
+  [ "$status" -eq 0 ]
+  [ "$(state '.firewall.rules | join(" ")')" = "443/tcp" ]
+  before_state="$(<"$TB_STATE_FILE")"
+  before_config="$(<"$TB_XRAY_CONFIG")"
+  : >"$MOCK_LOG"
+  run_with_real_fw delete-fail-443 --vless-port 8443
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"failed to remove rule 443/tcp"* ]]
+  [[ "$output" != *"removed rule 443/tcp"* ]]
+  [ "$(<"$TB_STATE_FILE")" = "$before_state" ]
+  [ "$(<"$TB_XRAY_CONFIG")" = "$before_config" ]
+
+  # 4. Direct fw_sync / fw_close_all keep failed rule deletions in CFG_FW_RULES.
+  run bash -c '
+    export TOASTBOX_SOURCE_ONLY=1
+    source "$1/src/main.sh"
+    TB_LANG=en
+    fw_backend() { printf "ufw"; }
+    ufw() {
+      case "$1" in
+        delete) return 1 ;;
+        allow) echo "Rule added" ;;
+      esac
+    }
+    CFG_FW_RULES=("443/tcp" "8443/tcp")
+    ! fw_sync "8443/tcp"
+    [[ "${CFG_FW_RULES[*]}" == "443/tcp 8443/tcp" ]]
+    ! fw_close_all
+    [[ "${CFG_FW_RULES[*]}" == "443/tcp 8443/tcp" ]]
+  ' _ "$REPO_ROOT"
+  [ "$status" -eq 0 ]
 }

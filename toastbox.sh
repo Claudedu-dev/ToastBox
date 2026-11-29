@@ -426,9 +426,11 @@ TB_MSG_EN[err_core_install]='Installing %s failed.'
 TB_MSG_EN[err_core_too_old]='%s %s is too old: ToastBox needs %s or newer. Run "update" to upgrade it.'
 TB_MSG_EN[err_core_version_too_old]='Requested %s %s is too old: ToastBox needs %s or newer.'
 TB_MSG_EN[warn_core_rolled_back]='Restored the previous %s binary.'
+TB_MSG_EN[warn_singbox_rolled_back]='Restored the previous sing-box package (%s).'
+TB_MSG_EN[warn_singbox_not_rolled_back]='sing-box remains at %s and could not be rolled back automatically; previous package version was %s.'
 TB_MSG_EN[ok_core_ready]='%s %s is installed.'
 TB_MSG_EN[err_render]='Could not generate the configuration.'
-TB_MSG_EN[err_validate]='%s rejected the generated configuration. Nothing was changed.'
+TB_MSG_EN[err_validate]='%s rejected the generated configuration; configuration was not applied.'
 TB_MSG_EN[err_backup_config]='Could not back up the existing configuration %s.'
 TB_MSG_EN[err_install_config]='Could not write the configuration to %s.'
 TB_MSG_EN[err_rollback_config]='Could not restore %s from backup %s.'
@@ -445,6 +447,9 @@ TB_MSG_EN[warn_old_core_restored]='Started the previous %s service again.'
 TB_MSG_EN[err_apply]='The configuration was not applied.'
 TB_MSG_EN[info_fw_opened]='Firewall (ufw): allowed %s'
 TB_MSG_EN[info_fw_closed]='Firewall (ufw): removed rule %s'
+TB_MSG_EN[err_fw_open_failed]='Firewall (ufw): failed to allow %s'
+TB_MSG_EN[warn_fw_close_failed]='Firewall (ufw): failed to remove rule %s; keeping ownership record'
+TB_MSG_EN[err_fw_sync]='Could not apply firewall (ufw) rules; rolled back node changes.'
 TB_MSG_EN[warn_extra_configs]='sing-box merges every JSON file in its configuration directory. These files are also loaded: %s'
 TB_MSG_EN[warn_clock]='The system clock is not NTP-synchronized. Shadowsocks 2022 rejects clients when the clocks differ too much; enable time sync (e.g. timedatectl set-ntp true).'
 TB_MSG_EN[ok_installed]='The node is deployed.'
@@ -772,9 +777,11 @@ TB_MSG_ZH[err_core_install]='安装 %s 失败。'
 TB_MSG_ZH[err_core_too_old]='%s %s 版本过旧：ToastBox 需要 %s 或更高版本。请执行 update 升级。'
 TB_MSG_ZH[err_core_version_too_old]='指定的 %s %s 版本过旧：ToastBox 需要 %s 或更高版本。'
 TB_MSG_ZH[warn_core_rolled_back]='已恢复之前的 %s 二进制文件。'
+TB_MSG_ZH[warn_singbox_rolled_back]='已恢复之前的 sing-box 软件包版本（%s）。'
+TB_MSG_ZH[warn_singbox_not_rolled_back]='sing-box 当前仍为 %s，未能自动回退；原软件包版本为 %s。'
 TB_MSG_ZH[ok_core_ready]='%s %s 已安装。'
 TB_MSG_ZH[err_render]='无法生成配置。'
-TB_MSG_ZH[err_validate]='%s 未通过对生成配置的校验，未做任何更改。'
+TB_MSG_ZH[err_validate]='%s 未通过对生成配置的校验，新配置未写入。'
 TB_MSG_ZH[err_backup_config]='无法备份现有配置 %s。'
 TB_MSG_ZH[err_install_config]='无法将配置写入 %s。'
 TB_MSG_ZH[err_rollback_config]='无法恢复 %s（备份：%s）。'
@@ -791,6 +798,9 @@ TB_MSG_ZH[warn_old_core_restored]='已重新启动之前的 %s 服务。'
 TB_MSG_ZH[err_apply]='配置未生效。'
 TB_MSG_ZH[info_fw_opened]='防火墙（ufw）：已放行 %s'
 TB_MSG_ZH[info_fw_closed]='防火墙（ufw）：已移除规则 %s'
+TB_MSG_ZH[err_fw_open_failed]='防火墙（ufw）：放行 %s 失败'
+TB_MSG_ZH[warn_fw_close_failed]='防火墙（ufw）：移除规则 %s 失败，已保留所有权记录'
+TB_MSG_ZH[err_fw_sync]='无法应用防火墙（ufw）规则，已回滚节点更改。'
 TB_MSG_ZH[warn_extra_configs]='sing-box 会合并配置目录下的所有 JSON 文件，以下文件也会被加载：%s'
 TB_MSG_ZH[warn_clock]='系统时钟未与 NTP 同步。两端时间相差过大时 Shadowsocks 2022 会拒绝连接，请开启时间同步（例如 timedatectl set-ntp true）。'
 TB_MSG_ZH[ok_installed]='节点部署完成。'
@@ -1433,52 +1443,98 @@ fw_backend() {
   fi
 }
 
-# fw_open RULE ("443/tcp"): succeeds only when a new rule was really added,
-# so that a rule the administrator created is never recorded as ours.
+# fw_open RULE ("443/tcp"):
+#   0  a new rule was added (record ownership in CFG_FW_RULES)
+#   1  the rule already existed (administrator-managed; do not claim ownership)
+#   2  ufw failed to apply the rule
 fw_open() {
-  local out
-  out="$(LC_ALL=C ufw allow "$1" comment 'ToastBox' 2>&1 || true)"
-  [[ "$out" == *"Rule added"* || "$out" == *"Rules updated"* ]]
+  local out rc=0
+  out="$(LC_ALL=C ufw allow "$1" comment 'ToastBox' 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    return 2
+  fi
+  if [[ "$out" == *"Rule added"* || "$out" == *"Rules updated"* ]]; then
+    return 0
+  fi
+  if [[ "$out" == *"Skipping"* || "$out" == *"existing"* ]]; then
+    return 1
+  fi
+  [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+  return 2
 }
 
+# fw_close RULE ("443/tcp"): succeeds when removed or already absent.
 fw_close() {
-  LC_ALL=C ufw delete allow "$1" >/dev/null 2>&1 || true
+  local out rc=0
+  out="$(LC_ALL=C ufw delete allow "$1" 2>&1)" || rc=$?
+  if ((rc != 0)); then
+    if [[ "$out" == *"non-existent"* && "$out" != *"ERROR:"* ]]; then
+      return 0
+    fi
+    [[ -n "$out" ]] && printf '%s\n' "$out" >&2
+    return 1
+  fi
+  if [[ "$out" == *"ERROR:"* ]]; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  return 0
 }
 
 # fw_sync RULE...: opens the wanted rules and closes rules that an earlier
 # run added but that are no longer needed. Tracks ownership in CFG_FW_RULES.
 fw_sync() {
   local -a wanted=("$@") kept=()
-  local rule backend
+  local rule backend rc=0 had_err=0
   backend="$(fw_backend)"
   if [[ -z "$backend" ]]; then
     return 0
   fi
   for rule in "${CFG_FW_RULES[@]}"; do
     if ! in_list "$rule" "${wanted[@]}"; then
-      fw_close "$rule"
-      log_info info_fw_closed "$rule"
+      if fw_close "$rule"; then
+        log_info info_fw_closed "$rule"
+      else
+        kept+=("$rule")
+        log_warn warn_fw_close_failed "$rule"
+        had_err=1
+      fi
     fi
   done
   for rule in "${wanted[@]}"; do
     if in_list "$rule" "${CFG_FW_RULES[@]}"; then
-      kept+=("$rule")
-    elif fw_open "$rule"; then
-      kept+=("$rule")
-      log_ok info_fw_opened "$rule"
+      in_list "$rule" "${kept[@]}" || kept+=("$rule")
+    else
+      rc=0
+      fw_open "$rule" || rc=$?
+      if ((rc == 0)); then
+        kept+=("$rule")
+        log_ok info_fw_opened "$rule"
+      elif ((rc != 1)); then
+        log_err err_fw_open_failed "$rule"
+        had_err=1
+      fi
     fi
   done
   CFG_FW_RULES=("${kept[@]}")
+  ((had_err == 0))
 }
 
 fw_close_all() {
   local rule
+  local -a remaining=()
   [[ -n "$(fw_backend)" ]] || return 0
   for rule in "${CFG_FW_RULES[@]}"; do
-    fw_close "$rule"
-    log_info info_fw_closed "$rule"
+    if fw_close "$rule"; then
+      log_info info_fw_closed "$rule"
+    else
+      remaining+=("$rule")
+      log_warn warn_fw_close_failed "$rule"
+    fi
   done
-  CFG_FW_RULES=()
+  CFG_FW_RULES=("${remaining[@]}")
+  ((${#remaining[@]} == 0))
 }
 
 # ===== src/lib/35-hy2-hop.sh =====
@@ -2598,20 +2654,27 @@ state_remove() {
 # backup_file PATH PREFIX: copies PATH into the backup directory and keeps
 # the five most recent copies for that prefix. Prints the backup path.
 backup_file() {
-  local src="$1" prefix="$2" dest old
+  local src="$1" prefix="$2" base dest keep_name n=0 old
   [[ -f "$src" ]] || return 0
   install -d -m 700 "$TB_STATE_DIR" "$TB_BACKUP_DIR" || return 1
-  dest="$TB_BACKUP_DIR/$prefix-$(date +%Y%m%d-%H%M%S)-$$.json"
-  if ! cp -p "$src" "$dest" || ! chmod 600 "$dest"; then
+  base="$prefix-$(date +%Y%m%d-%H%M%S)"
+  dest="$TB_BACKUP_DIR/$base-$$.json"
+  while [[ -e "$dest" ]]; do
+    n=$((n + 1))
+    dest="$TB_BACKUP_DIR/$base-$n-$$.json"
+  done
+  if ! cp "$src" "$dest" || ! chmod 600 "$dest"; then
     rm -f "$dest"
     return 1
   fi
-  # Newest first; drop everything after the fifth.
-  find "$TB_BACKUP_DIR" -maxdepth 1 -type f -name "$prefix-*.json" -printf '%T@ %p\n' |
-    sort -rn | awk 'NR > 5 {sub(/^[^ ]+ /, ""); print}' |
+  keep_name="${dest##*/}"
+  # Keep this backup plus at most the four newest earlier copies (five total).
+  find "$TB_BACKUP_DIR" -maxdepth 1 -type f -name "$prefix-*.json" ! -name "$keep_name" -printf '%T@ %p\n' |
+    sort -rn | awk 'NR > 4 {sub(/^[^ ]+ /, ""); print}' |
     while IFS= read -r old; do
       rm -f "$old"
     done || true
+  [[ -f "$dest" ]] || return 1
   printf '%s' "$dest"
 }
 
@@ -3967,9 +4030,33 @@ singbox_version() {
   "$TB_SINGBOX_BIN" version 2>/dev/null | awk 'NR == 1 {print $3}'
 }
 
+# Exact Debian package version when managed by dpkg, falling back to the
+# binary version string when TOASTBOX_SINGBOX_BIN overrides the binary path.
+singbox_installed_version() {
+  local pkg_ver=""
+  if [[ -z "${TOASTBOX_SINGBOX_BIN:-}" ]] && has_cmd dpkg-query; then
+    pkg_ver="$(dpkg-query -W -f='${Status}\t${Version}\n' sing-box 2>/dev/null |
+      awk -F'\t' '$1 == "install ok installed" {print $2; exit}')"
+  fi
+  if [[ -n "$pkg_ver" ]]; then
+    printf '%s' "$pkg_ver"
+    return 0
+  fi
+  singbox_is_installed && singbox_version
+}
+
+singbox_restore_version() {
+  local ver="$1"
+  [[ -n "$ver" ]] || return 1
+  apt_install --allow-downgrades "sing-box=$ver"
+}
+
 singbox_setup_repo() {
   install -d -m 755 /etc/apt/keyrings || return 1
-  tb_download "$TB_SINGBOX_KEY_URL" "$TB_SINGBOX_KEYRING" || die err_download "$TB_SINGBOX_KEY_URL"
+  if ! tb_download "$TB_SINGBOX_KEY_URL" "$TB_SINGBOX_KEYRING"; then
+    log_err err_download "$TB_SINGBOX_KEY_URL"
+    return 1
+  fi
   chmod a+r "$TB_SINGBOX_KEYRING" || return 1
   cat >"$TB_SINGBOX_APT_SOURCE" <<EOF || return 1
 Types: deb
@@ -3989,13 +4076,19 @@ EOF
 singbox_install() {
   local version="${1:-}" package="sing-box"
   singbox_setup_repo || return 1
-  apt-get update >&2 || die err_apt_update
+  if ! apt-get update >&2; then
+    log_err err_apt_update
+    return 1
+  fi
   if [[ -n "$version" ]]; then
     # Debian versions use "~" where the release tag has "-".
     version="${version#v}"
     package="sing-box=${version//-/\~}"
   fi
-  apt_install --allow-downgrades "$package" || die err_apt_install "$package"
+  if ! apt_install --allow-downgrades "$package"; then
+    log_err err_apt_install "$package"
+    return 1
+  fi
 }
 
 singbox_remove() {
@@ -4924,17 +5017,97 @@ EOF
 # are left out: no client needs them, and this output tends to get pasted into
 # issues and chats.
 show_json() {
-  local vless_uri="" ss_uri="" hy2_uri="" xhttp_uri="" xhttp_ws_uri=""
-  [[ "$OUT_VLESS" == "1" ]] && vless_uri="$(vless_link)"
-  [[ "$OUT_SS" == "1" ]] && ss_uri="$(ss_link)"
-  [[ "$OUT_HY2" == "1" ]] && hy2_uri="$(hy2_link)"
-  [[ "$OUT_XHTTP" == "1" ]] && xhttp_uri="$(xhttp_link)"
-  [[ "$OUT_XHTTP" == "1" && "$CFG_XHTTP_WS" == "1" ]] && xhttp_ws_uri="$(xhttp_ws_link)"
+  local vless_uri="" ss_uri="" hy2_uri="" xhttp_uri="" xhttp_ws_uri="" filtered=0
+  [[ -n "${OPT_PROTOCOLS:-}" ]] && filtered=1
+  [[ "${OUT_VLESS:-0}" == "1" ]] && vless_uri="$(vless_link)"
+  [[ "${OUT_SS:-0}" == "1" ]] && ss_uri="$(ss_link)"
+  [[ "${OUT_HY2:-0}" == "1" ]] && hy2_uri="$(hy2_link)"
+  [[ "${OUT_XHTTP:-0}" == "1" ]] && xhttp_uri="$(xhttp_link)"
+  [[ "${OUT_XHTTP:-0}" == "1" && "$CFG_XHTTP_WS" == "1" ]] && xhttp_ws_uri="$(xhttp_ws_link)"
+  # shellcheck disable=SC2016  # jq variables, not shell ones
   state_json | jq \
+    --arg out_vless "${OUT_VLESS:-0}" \
+    --arg out_ss "${OUT_SS:-0}" \
+    --arg out_hy2 "${OUT_HY2:-0}" \
+    --arg out_xhttp "${OUT_XHTTP:-0}" \
+    --arg filtered "$filtered" \
     --arg vless "$vless_uri" --arg ss "$ss_uri" --arg hy2 "$hy2_uri" \
     --arg xhttp "$xhttp_uri" --arg xhttp_ws "$xhttp_ws_uri" \
     --arg version "$TB_VERSION" '
-    del(.firewall, .schema, .vless.private_key, .hy2.key, .xhttp.key)
+    {
+      core: .core,
+      server_addr: .server_addr,
+      node_name: .node_name,
+      listen: .listen,
+      block_bt: .block_bt,
+      allow_private: .allow_private,
+      sockopt: .sockopt
+    }
+    + (if $out_vless == "1" then {
+      vless: {
+        enabled: true,
+        port: .vless.port,
+        uuid: .vless.uuid,
+        sni: .vless.sni,
+        target: .vless.target,
+        public_key: .vless.public_key,
+        short_id: .vless.short_id
+      }
+    } elif $filtered == "1" then {} else {vless: {enabled: false}} end)
+    + (if $out_ss == "1" then {
+      ss: {
+        enabled: true,
+        port: .ss.port,
+        method: .ss.method,
+        password: .ss.password,
+        network: .ss.network
+      }
+    } elif $filtered == "1" then {} else {ss: {enabled: false}} end)
+    + (if $out_hy2 == "1" then {
+      hy2: {
+        enabled: true,
+        port: .hy2.port,
+        password: .hy2.password,
+        tls: .hy2.tls,
+        sni: .hy2.sni,
+        cert: .hy2.cert,
+        cert_sha256: .hy2.cert_sha256,
+        obfs: .hy2.obfs,
+        obfs_password: (if .hy2.obfs == "salamander" then .hy2.obfs_password else "" end),
+        masquerade: .hy2.masquerade,
+        cert_file: .hy2.cert_file,
+        certbot_hook: .hy2.certbot_hook,
+        acme: .hy2.acme,
+        hop: .hy2.hop
+      }
+    } elif $filtered == "1" then {} else {hy2: {enabled: false}} end)
+    + (if $out_xhttp == "1" then {
+      xhttp: {
+        enabled: true,
+        tls: .xhttp.tls,
+        listen: .xhttp.listen,
+        port: .xhttp.port,
+        public_port: .xhttp.public_port,
+        connect_addr: .xhttp.connect_addr,
+        uuid: .xhttp.uuid,
+        host: .xhttp.host,
+        path: .xhttp.path,
+        mode: .xhttp.mode,
+        client_mode: .xhttp.client_mode,
+        alpn: .xhttp.alpn,
+        cert: .xhttp.cert,
+        cert_sha256: .xhttp.cert_sha256,
+        cert_file: .xhttp.cert_file,
+        certbot_hook: .xhttp.certbot_hook,
+        ws: (if .xhttp.ws.enabled then {
+          enabled: true,
+          port: .xhttp.ws.port,
+          public_port: .xhttp.ws.public_port,
+          path: .xhttp.ws.path,
+          heartbeat: .xhttp.ws.heartbeat
+        } else {enabled: false} end)
+      }
+    } elif $filtered == "1" then {} else {xhttp: {enabled: false}} end)
     + {toastbox_version: $version}
     + {links: ({} + (if $vless != "" then {vless: $vless} else {} end)
                   + (if $ss != "" then {ss: $ss} else {} end)
@@ -6531,6 +6704,7 @@ preflight_ports() {
 }
 
 TB_PREV_CORE_BIN=""
+TB_PREV_SINGBOX_VER=""
 TB_PREV_CORE_ACTIVE=0
 
 check_requested_core_version() {
@@ -6543,25 +6717,46 @@ check_requested_core_version() {
 }
 
 restore_core_bin() {
-  local prev_bin="$1" was_active="$2" svc="$3" tmp
-  [[ -n "$prev_bin" && -f "$prev_bin" && "$CFG_CORE" == "xray" ]] || return 0
-  tmp="$TB_XRAY_BIN.toastbox-restore"
-  if cp -p "$prev_bin" "$tmp" && mv -f "$tmp" "$TB_XRAY_BIN"; then
-    log_warn warn_core_rolled_back "$CFG_CORE"
-    if [[ "$was_active" == "1" ]]; then
+  local prev_bin="$1" was_active="$2" svc="$3" prev_pkg="${4:-$TB_PREV_SINGBOX_VER}" tmp cur_pkg=""
+  if [[ "$CFG_CORE" == "xray" ]]; then
+    [[ -n "$prev_bin" && -f "$prev_bin" ]] || return 0
+    tmp="$TB_XRAY_BIN.toastbox-restore"
+    if cp -p "$prev_bin" "$tmp" && mv -f "$tmp" "$TB_XRAY_BIN"; then
+      log_warn warn_core_rolled_back "$CFG_CORE"
+      if [[ "$was_active" == "1" ]]; then
+        service_restart_checked "$svc" || true
+      fi
+    else
+      rm -f "$tmp"
+    fi
+    return 0
+  fi
+
+  if [[ "$CFG_CORE" == "sing-box" && -n "$prev_pkg" ]]; then
+    cur_pkg="$(singbox_installed_version || true)"
+    if ! singbox_is_installed || [[ "$cur_pkg" != "$prev_pkg" ]]; then
+      if singbox_restore_version "$prev_pkg"; then
+        log_warn warn_singbox_rolled_back "$prev_pkg"
+        if [[ "$was_active" == "1" ]]; then
+          service_restart_checked "$svc" || true
+        fi
+      else
+        log_warn warn_singbox_not_rolled_back "${cur_pkg:-?}" "$prev_pkg"
+      fi
+    elif [[ "$was_active" == "1" ]] && ! service_is_active "$svc"; then
       service_restart_checked "$svc" || true
     fi
-  else
-    rm -f "$tmp"
   fi
+  return 0
 }
 
 # ensure_core [force]: installs the core when it is missing, when a specific
 # version was requested or when forced (update), then checks that it is
 # recent enough for the configuration we write.
 ensure_core() {
-  local force="${1:-0}" version min prev_bin="" was_active=0 svc=""
+  local force="${1:-0}" version min prev_bin="" prev_pkg="" was_active=0 svc=""
   TB_PREV_CORE_BIN=""
+  TB_PREV_SINGBOX_VER=""
   TB_PREV_CORE_ACTIVE=0
   check_sockopt_support "$CFG_CORE"
   check_xhttp_core_support "$CFG_CORE"
@@ -6573,23 +6768,26 @@ ensure_core() {
     if [[ "$CFG_CORE" == "xray" && -f "$TB_XRAY_BIN" ]]; then
       prev_bin="$TB_TMP/prev-xray"
       cp -p "$TB_XRAY_BIN" "$prev_bin" || prev_bin=""
+    elif [[ "$CFG_CORE" == "sing-box" ]] && singbox_is_installed; then
+      prev_pkg="$(singbox_installed_version || true)"
     fi
     log_info info_installing_core "$CFG_CORE"
     if ! core_call install "$OPT_CORE_VERSION"; then
-      restore_core_bin "$prev_bin" "$was_active" "$svc"
+      restore_core_bin "$prev_bin" "$was_active" "$svc" "$prev_pkg"
       die err_core_install "$CFG_CORE"
     fi
   fi
   if ! core_call is_installed; then
-    restore_core_bin "$prev_bin" "$was_active" "$svc"
+    restore_core_bin "$prev_bin" "$was_active" "$svc" "$prev_pkg"
     die err_core_install "$CFG_CORE"
   fi
   version="$(core_call version || true)"
   if [[ -z "$version" ]] || ! ver_ge "$version" "$min"; then
-    restore_core_bin "$prev_bin" "$was_active" "$svc"
+    restore_core_bin "$prev_bin" "$was_active" "$svc" "$prev_pkg"
     die err_core_too_old "$CFG_CORE" "${version:-?}" "$min"
   fi
   TB_PREV_CORE_BIN="$prev_bin"
+  TB_PREV_SINGBOX_VER="$prev_pkg"
   TB_PREV_CORE_ACTIVE="$was_active"
   log_ok ok_core_ready "$CFG_CORE" "$version"
 }
@@ -6870,11 +7068,21 @@ cmd_install() {
   fi
 
   local -a old_fw_rules=("${CFG_FW_RULES[@]}")
-  sync_firewall
+  if ! sync_firewall; then
+    if [[ "$OPT_NO_FIREWALL" != "1" ]]; then
+      fw_sync "${old_fw_rules[@]}" || true
+    fi
+    acme_timer_restore "$acme_backup"
+    certbot_hook_restore "$hook_backup"
+    hy2_hop_restore "$hop_backup"
+    rollback_applied_config "$old_svc"
+    restore_core_bin "$TB_PREV_CORE_BIN" "$TB_PREV_CORE_ACTIVE" "$(core_call service)"
+    die err_fw_sync
+  fi
 
   if ! state_save; then
     if [[ "$OPT_NO_FIREWALL" != "1" ]]; then
-      fw_sync "${old_fw_rules[@]}"
+      fw_sync "${old_fw_rules[@]}" || true
     fi
     acme_timer_restore "$acme_backup"
     certbot_hook_restore "$hook_backup"
@@ -6914,7 +7122,11 @@ cmd_update() {
     restore_core_bin "$TB_PREV_CORE_BIN" "$TB_PREV_CORE_ACTIVE" "$(core_call service)"
     die err_apply
   fi
-  state_save || die err_state_save "$TB_STATE_FILE"
+  if ! state_save; then
+    rollback_applied_config
+    restore_core_bin "$TB_PREV_CORE_BIN" "$TB_PREV_CORE_ACTIVE" "$(core_call service)"
+    die err_state_save "$TB_STATE_FILE"
+  fi
   log_ok ok_updated "$CFG_CORE" "$(core_call version || true)"
 }
 
@@ -7081,7 +7293,7 @@ cmd_uninstall() {
   hy2_hop_disable
   certbot_hook_remove
   acme_timer_remove
-  fw_close_all
+  fw_close_all || true
   if [[ "$OPT_PURGE" == "1" ]]; then
     rm -rf "$TB_STATE_DIR"
   else

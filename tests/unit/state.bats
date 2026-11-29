@@ -97,6 +97,24 @@ setup() { load_toastbox; }
   [ -z "$output" ]
 }
 
+@test "backup_file keeps the new backup when source mtime is older than five existing backups" {
+  local i dest src="$BATS_TEST_TMPDIR/config.json"
+  mkdir -p "$TB_BACKUP_DIR"
+  for i in 1 2 3 4 5; do
+    echo "{\"old\": $i}" >"$TB_BACKUP_DIR/xray-config-2030010$i-000000-1.json"
+    touch -d "2030-01-0$i 00:00:00" "$TB_BACKUP_DIR/xray-config-2030010$i-000000-1.json"
+  done
+  echo '{"current": true}' >"$src"
+  touch -d "2020-01-01 00:00:00" "$src"
+
+  dest="$(backup_file "$src" "xray-config")"
+  [ -n "$dest" ]
+  [ -f "$dest" ]
+  [ "$(<"$dest")" = '{"current": true}' ]
+  [ "$(find "$TB_BACKUP_DIR" -name 'xray-config-*.json' | wc -l)" -eq 5 ]
+  [ ! -e "$TB_BACKUP_DIR/xray-config-20300101-000000-1.json" ]
+}
+
 @test "hy2 state round-trips multiline PEM certificates and settings" {
   sample_node
   sample_hy2
